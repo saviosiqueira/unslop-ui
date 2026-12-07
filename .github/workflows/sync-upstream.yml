@@ -1,0 +1,114 @@
+name: Sync upstream as unslop-ui
+
+on:
+  schedule:
+    # Daily at 06:00 UTC
+    - cron: "0 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout fork
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Fetch upstream and apply unslop-ui rename
+        id: sync
+        run: |
+          set -euo pipefail
+
+          UPSTREAM_URL="https://github.com/heydamir/unslop.git"
+          UPSTREAM_BRANCH="main"
+
+          git remote remove upstream 2>/dev/null || true
+          git remote add upstream "$UPSTREAM_URL"
+          git fetch --depth=1 upstream "$UPSTREAM_BRANCH"
+          UPSTREAM_SHA="$(git rev-parse --short upstream/$UPSTREAM_BRANCH)"
+          echo "upstream_sha=$UPSTREAM_SHA" >> "$GITHUB_OUTPUT"
+
+          TMP_DIR="$(mktemp -d)"
+          trap 'rm -rf "$TMP_DIR"' EXIT
+
+          git archive "upstream/$UPSTREAM_BRANCH" | tar -x -C "$TMP_DIR"
+          rm -rf "$TMP_DIR/.github"
+
+          python3 - "$TMP_DIR" <<'PY'
+          import pathlib
+          import re
+          import shutil
+          import sys
+
+          root = pathlib.Path(sys.argv[1])
+          old_skill_dir = root / "skills" / "unslop"
+          new_skill_dir = root / "skills" / "unslop-ui"
+
+          if not old_skill_dir.is_dir():
+              raise SystemExit(f"Expected {old_skill_dir} in upstream repo, not found")
+
+          if new_skill_dir.exists():
+              shutil.rmtree(new_skill_dir)
+          old_skill_dir.rename(new_skill_dir)
+
+          # 1. Rename frontmatter `name: unslop` -> `name: unslop-ui` in SKILL.md
+          skill_md = new_skill_dir / "SKILL.md"
+          text = skill_md.read_text(encoding="utf-8")
+          m = re.match(r"^(---\r?\n)(.*?)(\r?\n---\r?\n)", text, flags=re.DOTALL)
+          if not m:
+              raise SystemExit("SKILL.md is missing YAML frontmatter")
+
+          frontmatter, count = re.subn(
+              r"(?m)^(name:\s*)unslop(\s*)$",
+              r"\1unslop-ui\2",
+              m.group(2),
+              count=1,
+          )
+          if count != 1:
+              raise SystemExit(f"Expected exactly 1 frontmatter name: unslop, replaced {count}")
+
+          skill_md.write_text(m.group(1) + frontmatter + m.group(3) + text[m.end():], encoding="utf-8")
+
+          # 2. Update Codex/OpenAI skill metadata if present
+          openai_yaml = new_skill_dir / "agents" / "openai.yaml"
+          if openai_yaml.is_file():
+              oy = openai_yaml.read_text(encoding="utf-8")
+              oy = re.sub(r'(?m)^(\s*display_name:\s*)"Unslop"(\s*)$', r'\1"Unslop UI"\2', oy)
+              oy = oy.replace("$unslop", "$unslop-ui")
+              openai_yaml.write_text(oy, encoding="utf-8")
+
+          # 3. Update Claude plugin manifests if present
+          for rel in (".claude-plugin/plugin.json", ".claude-plugin/marketplace.json"):
+              p = root / rel
+              if p.is_file():
+                  content = p.read_text(encoding="utf-8")
+                  content = re.sub(r'("name"\s*:\s*)"unslop"', r'\1"unslop-ui"', content)
+                  p.write_text(content, encoding="utf-8")
+          PY
+
+          rsync -a --delete --exclude='.git' --exclude='.github' "$TMP_DIR/" ./
+
+          if [ -z "$(git status --porcelain)" ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "Already up to date with heydamir/unslop@$UPSTREAM_SHA"
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Commit and push synced changes
+        if: steps.sync.outputs.changed == 'true'
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add -A
+          git commit -m "chore: sync heydamir/unslop@${{ steps.sync.outputs.upstream_sha }} as unslop-ui"
+          git push origin HEAD:main
